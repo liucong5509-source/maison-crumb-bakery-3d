@@ -1,0 +1,771 @@
+import math
+import os
+import random
+import bpy
+import bmesh
+from mathutils import Vector, Matrix
+
+
+def log_stage(msg: str) -> None:
+    print(f"[STAGE] {msg}", flush=True)
+
+
+def clear_scene() -> None:
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    log_stage("场景清空完成")
+
+
+def mix_color_node(nodes, links, fac_socket, col_a, col_b):
+    """Blender 4.x safe color mix node."""
+    mix = nodes.new(type="ShaderNodeMix")
+    mix.data_type = "RGBA"
+    mix.blend_type = "MIX"
+    color_inputs = [s for s in mix.inputs if s.type == "RGBA"]
+    color_outputs = [s for s in mix.outputs if s.type == "RGBA"]
+    if fac_socket is not None:
+        links.new(fac_socket, mix.inputs[0])
+    if isinstance(col_a, tuple):
+        color_inputs[0].default_value = col_a
+    else:
+        links.new(col_a, color_inputs[0])
+    if isinstance(col_b, tuple):
+        color_inputs[1].default_value = col_b
+    else:
+        links.new(col_b, color_inputs[1])
+    return color_outputs[0]
+
+
+def create_oak_herringbone_material() -> bpy.types.Material:
+    mat = bpy.data.materials.new(name="Mat_Herringbone_Oak")
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    nodes.clear()
+
+    out = nodes.new("ShaderNodeOutputMaterial")
+    out.location = (900, 0)
+
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (600, 0)
+    links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+    # Per-plank random attribute & local plank UV
+    attr_rand = nodes.new("ShaderNodeAttribute")
+    attr_rand.attribute_name = "plank_rand"
+    attr_rand.location = (-850, 200)
+
+    tex_coord = nodes.new("ShaderNodeTexCoord")
+    tex_coord.location = (-850, -50)
+
+    # Offset UV per plank so grain doesn't repeat across adjacent planks
+    comb_off = nodes.new("ShaderNodeCombineXYZ")
+    comb_off.location = (-650, 150)
+    links.new(attr_rand.outputs["Fac"], comb_off.inputs["X"])
+
+    math_off_y = nodes.new("ShaderNodeMath")
+    math_off_y.operation = "MULTIPLY"
+    math_off_y.inputs[1].default_value = 3.71
+    math_off_y.location = (-650, 250)
+    links.new(attr_rand.outputs["Fac"], math_off_y.inputs[0])
+    links.new(math_off_y.outputs["Value"], comb_off.inputs["Y"])
+
+    vec_add = nodes.new("ShaderNodeVectorMath")
+    vec_add.operation = "ADD"
+    vec_add.location = (-450, 50)
+    links.new(tex_coord.outputs["UV"], vec_add.inputs[0])
+    links.new(comb_off.outputs["Vector"], vec_add.inputs[1])
+
+    # Wood grain along plank length (UV.x)
+    mapping = nodes.new("ShaderNodeMapping")
+    mapping.inputs["Scale"].default_value = (1.6, 18.0, 1.0)
+    mapping.location = (-280, 50)
+    links.new(vec_add.outputs["Vector"], mapping.inputs["Vector"])
+
+    noise_warp = nodes.new("ShaderNodeTexNoise")
+    noise_warp.inputs["Scale"].default_value = 4.5
+    noise_warp.inputs["Detail"].default_value = 6.0
+    noise_warp.inputs["Roughness"].default_value = 0.65
+    noise_warp.location = (-100, 200)
+    links.new(mapping.outputs["Vector"], noise_warp.inputs["Vector"])
+
+    wave = nodes.new("ShaderNodeTexWave")
+    wave.wave_type = "BANDS"
+    wave.bands_direction = "Y"
+    wave.wave_profile = "SIN"
+    wave.inputs["Scale"].default_value = 8.0
+    wave.inputs["Distortion"].default_value = 8.5
+    wave.inputs["Detail"].default_value = 7.0
+    wave.inputs["Detail Scale"].default_value = 2.2
+    wave.location = (-100, -40)
+    links.new(mapping.outputs["Vector"], wave.inputs["Vector"])
+
+    # Contrast boost on wave grain
+    ramp_wave = nodes.new("ShaderNodeValToRGB")
+    ramp_wave.location = (60, -40)
+    ramp_wave.color_ramp.elements[0].position = 0.22
+    ramp_wave.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+    ramp_wave.color_ramp.elements[1].position = 0.78
+    ramp_wave.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
+    links.new(wave.outputs["Fac"], ramp_wave.inputs["Fac"])
+
+    # Fine pores
+    noise_fine = nodes.new("ShaderNodeTexNoise")
+    noise_fine.inputs["Scale"].default_value = 75.0
+    noise_fine.inputs["Detail"].default_value = 8.0
+    noise_fine.location = (-100, -280)
+    links.new(mapping.outputs["Vector"], noise_fine.inputs["Vector"])
+
+    grain_mix = nodes.new("ShaderNodeMath")
+    grain_mix.operation = "MULTIPLY_ADD"
+    grain_mix.inputs[1].default_value = 0.76
+    grain_mix.location = (180, -20)
+    links.new(ramp_wave.outputs["Color"], grain_mix.inputs[0])
+
+    fine_scaled = nodes.new("ShaderNodeMath")
+    fine_scaled.operation = "MULTIPLY"
+    fine_scaled.inputs[1].default_value = 0.24
+    fine_scaled.location = (-80, -460)
+    links.new(noise_fine.outputs["Fac"], fine_scaled.inputs[0])
+    links.new(fine_scaled.outputs["Value"], grain_mix.inputs[2])
+
+    # Warm honey oak color ramp (wider dark-to-warm-honey contrast)
+    ramp_wood = nodes.new("ShaderNodeValToRGB")
+    ramp_wood.location = (280, 120)
+    elts = ramp_wood.color_ramp.elements
+    elts[0].position = 0.18
+    elts[0].color = (0.11, 0.055, 0.022, 1.0)
+    elts[1].position = 0.82
+    elts[1].color = (0.52, 0.325, 0.155, 1.0)
+    mid = ramp_wood.color_ramp.elements.new(0.50)
+    mid.color = (0.31, 0.175, 0.075, 1.0)
+    links.new(grain_mix.outputs["Value"], ramp_wood.inputs["Fac"])
+
+    # Per-plank tone variation (0.65 .. 1.30)
+    ramp_plank = nodes.new("ShaderNodeValToRGB")
+    ramp_plank.location = (280, 340)
+    ramp_plank.color_ramp.elements[0].position = 0.0
+    ramp_plank.color_ramp.elements[0].color = (0.65, 0.61, 0.57, 1.0)
+    ramp_plank.color_ramp.elements[1].position = 1.0
+    ramp_plank.color_ramp.elements[1].color = (1.30, 1.24, 1.15, 1.0)
+    links.new(attr_rand.outputs["Fac"], ramp_plank.inputs["Fac"])
+
+    mult_col = nodes.new("ShaderNodeMix")
+    mult_col.data_type = "RGBA"
+    mult_col.blend_type = "MULTIPLY"
+    mult_col.inputs[0].default_value = 1.0
+    mult_col.location = (460, 220)
+    c_in = [s for s in mult_col.inputs if s.type == "RGBA"]
+    c_out = [s for s in mult_col.outputs if s.type == "RGBA"]
+    links.new(ramp_wood.outputs["Color"], c_in[0])
+    links.new(ramp_plank.outputs["Color"], c_in[1])
+    links.new(c_out[0], bsdf.inputs["Base Color"])
+
+    # Satin matte oak roughness (0.30 .. 0.48)
+    ramp_rough = nodes.new("ShaderNodeValToRGB")
+    ramp_rough.location = (280, -140)
+    ramp_rough.color_ramp.elements[0].position = 0.15
+    ramp_rough.color_ramp.elements[0].color = (0.30, 0.30, 0.30, 1.0)
+    ramp_rough.color_ramp.elements[1].position = 0.88
+    ramp_rough.color_ramp.elements[1].color = (0.48, 0.48, 0.48, 1.0)
+    links.new(grain_mix.outputs["Value"], ramp_rough.inputs["Fac"])
+    links.new(ramp_rough.outputs["Color"], bsdf.inputs["Roughness"])
+
+    # Stronger bump for wood grain (0.15)
+    bump = nodes.new("ShaderNodeBump")
+    bump.inputs["Strength"].default_value = 0.15
+    bump.inputs["Distance"].default_value = 0.003
+    bump.location = (440, -280)
+    links.new(grain_mix.outputs["Value"], bump.inputs["Height"])
+    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+
+    return mat
+
+
+def create_subfloor_material() -> bpy.types.Material:
+    mat = bpy.data.materials.new(name="Mat_Subfloor_Grout")
+    mat.use_nodes = True
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = (0.045, 0.032, 0.022, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.85
+    return mat
+
+
+def create_cream_plaster_material() -> bpy.types.Material:
+    mat = bpy.data.materials.new(name="Mat_Cream_Plaster")
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    nodes.clear()
+
+    out = nodes.new("ShaderNodeOutputMaterial")
+    out.location = (760, 0)
+
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (460, 0)
+    links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+    tex_coord = nodes.new("ShaderNodeTexCoord")
+    tex_coord.location = (-700, 0)
+
+    # Large soft limewash / plaster clouding
+    noise_large = nodes.new("ShaderNodeTexNoise")
+    noise_large.inputs["Scale"].default_value = 1.4
+    noise_large.inputs["Detail"].default_value = 6.0
+    noise_large.inputs["Roughness"].default_value = 0.65
+    noise_large.location = (-440, 140)
+    links.new(tex_coord.outputs["Object"], noise_large.inputs["Vector"])
+
+    # Contrast ramp for large plaster clouds so mottling is clearly visible at 720p
+    ramp_cloud = nodes.new("ShaderNodeValToRGB")
+    ramp_cloud.location = (-200, 140)
+    ramp_cloud.color_ramp.elements[0].position = 0.28
+    ramp_cloud.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+    ramp_cloud.color_ramp.elements[1].position = 0.72
+    ramp_cloud.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
+    links.new(noise_large.outputs["Fac"], ramp_cloud.inputs["Fac"])
+
+    # Fine plaster grain (higher scale + stronger contrast)
+    noise_fine = nodes.new("ShaderNodeTexNoise")
+    noise_fine.inputs["Scale"].default_value = 85.0
+    noise_fine.inputs["Detail"].default_value = 10.0
+    noise_fine.inputs["Roughness"].default_value = 0.75
+    noise_fine.location = (-440, -160)
+    links.new(tex_coord.outputs["Object"], noise_fine.inputs["Vector"])
+
+    ramp_fine = nodes.new("ShaderNodeValToRGB")
+    ramp_fine.location = (-200, -160)
+    ramp_fine.color_ramp.elements[0].position = 0.30
+    ramp_fine.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+    ramp_fine.color_ramp.elements[1].position = 0.70
+    ramp_fine.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
+    links.new(noise_fine.outputs["Fac"], ramp_fine.inputs["Fac"])
+
+    # Wider warm cream palette (deeper dark end & brighter warmer light end)
+    col_out = mix_color_node(
+        nodes,
+        links,
+        ramp_cloud.outputs["Color"],
+        (0.58, 0.52, 0.44, 1.0),
+        (0.93, 0.88, 0.79, 1.0),
+    )
+    links.new(col_out, bsdf.inputs["Base Color"])
+
+    # Subtle roughness variation
+    ramp_r = nodes.new("ShaderNodeValToRGB")
+    ramp_r.location = (140, -40)
+    ramp_r.color_ramp.elements[0].position = 0.15
+    ramp_r.color_ramp.elements[0].color = (0.70, 0.70, 0.70, 1.0)
+    ramp_r.color_ramp.elements[1].position = 0.85
+    ramp_r.color_ramp.elements[1].color = (0.90, 0.90, 0.90, 1.0)
+    links.new(ramp_cloud.outputs["Color"], ramp_r.inputs["Fac"])
+    links.new(ramp_r.outputs["Color"], bsdf.inputs["Roughness"])
+
+    # Combine fine grain + soft clouding into bump (strength ~0.15)
+    bump_mix = nodes.new("ShaderNodeMath")
+    bump_mix.operation = "MULTIPLY_ADD"
+    bump_mix.inputs[1].default_value = 0.75
+    bump_mix.location = (40, -240)
+    links.new(ramp_fine.outputs["Color"], bump_mix.inputs[0])
+
+    cloud_scaled = nodes.new("ShaderNodeMath")
+    cloud_scaled.operation = "MULTIPLY"
+    cloud_scaled.inputs[1].default_value = 0.25
+    cloud_scaled.location = (40, -390)
+    links.new(ramp_cloud.outputs["Color"], cloud_scaled.inputs[0])
+    links.new(cloud_scaled.outputs["Value"], bump_mix.inputs[2])
+
+    bump = nodes.new("ShaderNodeBump")
+    bump.inputs["Strength"].default_value = 0.15
+    bump.inputs["Distance"].default_value = 0.004
+    bump.location = (240, -240)
+    links.new(bump_mix.outputs["Value"], bump.inputs["Height"])
+    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+
+    return mat
+
+
+def create_baseboard_material() -> bpy.types.Material:
+    mat = bpy.data.materials.new(name="Mat_Baseboard")
+    mat.use_nodes = True
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = (0.85, 0.82, 0.76, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.45
+    return mat
+
+
+def create_black_frame_material() -> bpy.types.Material:
+    mat = bpy.data.materials.new(name="Mat_Black_Steel_Frame")
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    nodes.clear()
+
+    out = nodes.new("ShaderNodeOutputMaterial")
+    out.location = (520, 0)
+
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (240, 0)
+    bsdf.inputs["Base Color"].default_value = (0.025, 0.027, 0.030, 1.0)
+    bsdf.inputs["Metallic"].default_value = 0.75
+    bsdf.inputs["Roughness"].default_value = 0.34
+    links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+    tex_coord = nodes.new("ShaderNodeTexCoord")
+    tex_coord.location = (-300, -120)
+    noise = nodes.new("ShaderNodeTexNoise")
+    noise.inputs["Scale"].default_value = 40.0
+    noise.inputs["Detail"].default_value = 4.0
+    noise.location = (-100, -120)
+    links.new(tex_coord.outputs["Object"], noise.inputs["Vector"])
+
+    bump = nodes.new("ShaderNodeBump")
+    bump.inputs["Strength"].default_value = 0.03
+    bump.inputs["Distance"].default_value = 0.001
+    bump.location = (60, -120)
+    links.new(noise.outputs["Fac"], bump.inputs["Height"])
+    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+
+    return mat
+
+
+def create_glass_material() -> bpy.types.Material:
+    """Blender 4.x architectural glass using Transmission Weight + shadow-ray transparency."""
+    mat = bpy.data.materials.new(name="Mat_Window_Glass")
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    nodes.clear()
+
+    out = nodes.new("ShaderNodeOutputMaterial")
+    out.location = (650, 0)
+
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (120, 120)
+    bsdf.inputs["Base Color"].default_value = (0.96, 0.98, 0.99, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.02
+    bsdf.inputs["IOR"].default_value = 1.52
+    bsdf.inputs["Transmission Weight"].default_value = 1.0
+
+    transp = nodes.new("ShaderNodeBsdfTransparent")
+    transp.location = (120, -180)
+    transp.inputs["Color"].default_value = (0.98, 0.98, 0.98, 1.0)
+
+    lp = nodes.new("ShaderNodeLightPath")
+    lp.location = (120, 320)
+
+    mix_sh = nodes.new("ShaderNodeMixShader")
+    mix_sh.location = (430, 0)
+    links.new(lp.outputs["Is Shadow Ray"], mix_sh.inputs["Fac"])
+    links.new(bsdf.outputs["BSDF"], mix_sh.inputs[1])
+    links.new(transp.outputs["BSDF"], mix_sh.inputs[2])
+    links.new(mix_sh.outputs["Shader"], out.inputs["Surface"])
+
+    return mat
+
+
+def create_skylight_panel_material() -> bpy.types.Material:
+    """Bright warm-white emissive exterior backdrop visible through windows."""
+    mat = bpy.data.materials.new(name="Mat_Exterior_Skylight_Panel")
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    nodes.clear()
+
+    out = nodes.new("ShaderNodeOutputMaterial")
+    out.location = (400, 0)
+
+    emit = nodes.new("ShaderNodeEmission")
+    emit.location = (140, 0)
+    emit.inputs["Color"].default_value = (1.0, 0.96, 0.88, 1.0)
+    emit.inputs["Strength"].default_value = 6.5
+    links.new(emit.outputs["Emission"], out.inputs["Surface"])
+
+    return mat
+
+
+def build_herringbone_floor(mat_oak: bpy.types.Material, mat_subfloor: bpy.types.Material) -> None:
+    """
+    Mathematically exact 45-degree herringbone oak planks with zero gaps,
+    zero overlaps, and zero misalignment for 5.8m x 6.0m room (x: -2.9..2.9, y: -3..3).
+    Each plank has a 0.8mm inset bevel seam over a dark subfloor.
+    """
+    bm_sub = bmesh.new()
+    bmesh.ops.create_cube(bm_sub, size=1.0)
+    for v in bm_sub.verts:
+        v.co.x *= 6.50
+        v.co.y *= 6.30
+        v.co.z = -0.02 if v.co.z < 0 else -0.0025
+    mesh_sub = bpy.data.meshes.new("Subfloor_Mesh")
+    bm_sub.to_mesh(mesh_sub)
+    bm_sub.free()
+    obj_sub = bpy.data.objects.new("Subfloor", mesh_sub)
+    obj_sub.data.materials.append(mat_subfloor)
+    bpy.context.collection.objects.link(obj_sub)
+
+    w = 0.095        # plank width (9.5 cm)
+    k = 5            # aspect ratio -> plank length = 47.5 cm
+    inset = 0.0008   # 0.8 mm half-seam -> 1.6 mm clean micro-grout
+    bevel_h = 0.0012 # subtle chamfer depth
+    thickness = 0.015
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+
+    def uv_to_xy(u: float, v: float):
+        return (u - v) * inv_sqrt2 * w, (u + v) * inv_sqrt2 * w
+
+    bm = bmesh.new()
+    rand_layer = bm.faces.layers.float.new("plank_rand")
+    uv_layer = bm.loops.layers.uv.new("UVMap")
+
+    rng = random.Random(42)
+
+    def add_plank(u0: float, u1: float, v0: float, v1: float, along_u: bool) -> None:
+        du = inset / w
+        dv = inset / w
+        ua, ub = u0 + du, u1 - du
+        va, vb = v0 + dv, v1 - dv
+
+        corners_uv = [(ua, va), (ub, va), (ub, vb), (ua, vb)]
+        corners_xy = [uv_to_xy(u, v) for u, v in corners_uv]
+        xs = [p[0] for p in corners_xy]
+        ys = [p[1] for p in corners_xy]
+        if max(xs) < -3.05 or min(xs) > 3.05 or max(ys) < -3.15 or min(ys) > 3.15:
+            return
+
+        top_verts = [bm.verts.new((x, y, 0.0)) for x, y in corners_xy]
+
+        uc0, uc1 = u0 + du * 0.25, u1 - du * 0.25
+        vc0, vc1 = v0 + dv * 0.25, v1 - dv * 0.25
+        chamfer_xy = [uv_to_xy(u, v) for u, v in [(uc0, vc0), (uc1, vc0), (uc1, vc1), (uc0, vc1)]]
+        mid_verts = [bm.verts.new((x, y, -bevel_h)) for x, y in chamfer_xy]
+        bot_verts = [bm.verts.new((x, y, -thickness)) for x, y in chamfer_xy]
+
+        r_val = rng.random()
+
+        f_top = bm.faces.new(top_verts)
+        f_top[rand_layer] = r_val
+        f_top.smooth = False
+
+        uv_coords = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] if along_u else [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0)]
+        for loop, uv in zip(f_top.loops, uv_coords):
+            loop[uv_layer].uv = uv
+
+        for i in range(4):
+            j = (i + 1) % 4
+            f_bevel = bm.faces.new([top_verts[i], mid_verts[i], mid_verts[j], top_verts[j]])
+            f_bevel[rand_layer] = r_val
+            f_side = bm.faces.new([mid_verts[i], bot_verts[i], bot_verts[j], mid_verts[j]])
+            f_side[rand_layer] = r_val
+
+    max_uv = int(math.ceil((3.1 + 3.2) * math.sqrt(2.0) / w)) + k + 4
+    t_min = -max_uv // k - 2
+    t_max = max_uv // k + 2
+    s_min = -max_uv - 2
+    s_max = max_uv + 2
+
+    for t in range(t_min, t_max + 1):
+        u_shift = 2 * k * t
+        for s in range(s_min, s_max + 1):
+            add_plank(s + u_shift, s + k + u_shift, s, s + 1, along_u=True)
+            add_plank(s + u_shift, s + 1 + u_shift, s + 1, s + 1 + k, along_u=False)
+
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    mesh = bpy.data.meshes.new("Herringbone_Floor_Mesh")
+    bm.to_mesh(mesh)
+    bm.free()
+
+    obj_floor = bpy.data.objects.new("Herringbone_Floor", mesh)
+    obj_floor.data.materials.append(mat_oak)
+    bpy.context.collection.objects.link(obj_floor)
+    log_stage("地板完成")
+
+
+def add_box(name: str, x0: float, x1: float, y0: float, y1: float, z0: float, z1: float, mat: bpy.types.Material):
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    cx, cy, cz = 0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1)
+    sx, sy, sz = (x1 - x0), (y1 - y0), (z1 - z0)
+    for v in bm.verts:
+        v.co.x = cx + v.co.x * sx
+        v.co.y = cy + v.co.y * sy
+        v.co.z = cz + v.co.z * sz
+    mesh = bpy.data.meshes.new(f"{name}_Mesh")
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    obj.data.materials.append(mat)
+    bpy.context.collection.objects.link(obj)
+    return obj
+
+
+def build_walls_and_ceiling(mat_wall: bpy.types.Material, mat_baseboard: bpy.types.Material):
+    wall_t = 0.35
+    win_spans = [
+        (-2.64, -1.59),
+        (-1.23, -0.18),
+        (0.18, 1.23),
+        (1.59, 2.64),
+    ]
+    pier_spans = [
+        (-3.00, -2.64),
+        (-1.59, -1.23),
+        (-0.18, 0.18),
+        (1.23, 1.59),
+        (2.64, 3.00),
+    ]
+
+    add_box("Wall_Left_Bottom", -2.9 - wall_t, -2.9, -3.00, 3.00, 0.0, 0.5, mat_wall)
+    add_box("Wall_Left_Top", -2.9 - wall_t, -2.9, -3.00, 3.00, 2.9, 3.4, mat_wall)
+
+    for idx, (y0, y1) in enumerate(pier_spans, start=1):
+        add_box(f"Wall_Left_Pier_{idx}", -2.9 - wall_t, -2.9, y0, y1, 0.5, 2.9, mat_wall)
+
+    add_box("Wall_Back", -2.9 - wall_t, 2.9 + wall_t, 3.0, 3.0 + wall_t, 0.0, 3.4, mat_wall)
+    add_box("Wall_Right", 2.9, 2.9 + wall_t, -3.0, 3.0 + wall_t, 0.0, 3.4, mat_wall)
+    add_box("Ceiling", -2.9 - wall_t, 2.9 + wall_t, -3.0, 3.0 + wall_t, 3.4, 3.65, mat_wall)
+
+    bb_h = 0.095
+    bb_t = 0.015
+    add_box("Baseboard_Left", -2.9, -2.9 + bb_t, -3.0, 3.0, 0.0, bb_h, mat_baseboard)
+    add_box("Baseboard_Back", -2.9, 2.9, 3.0 - bb_t, 3.0, 0.0, bb_h, mat_baseboard)
+    add_box("Baseboard_Right", 2.9 - bb_t, 2.9, -3.0, 3.0, 0.0, bb_h, mat_baseboard)
+
+    log_stage("墙体与天花板完成")
+    return win_spans
+
+
+def build_left_windows(
+    win_spans,
+    mat_frame: bpy.types.Material,
+    mat_glass: bpy.types.Material,
+    mat_skylight: bpy.types.Material,
+) -> None:
+    """4 tall black-steel windows on left wall (x = -2.9), each 2 columns x 3 rows, z = 0.5..2.9."""
+    z0, z1 = 0.5, 2.9
+    x_center = -3.06
+    frame_depth = 0.065
+    outer_t = 0.042
+    mullion_t = 0.028
+    glass_t = 0.006
+
+    fx0 = x_center - frame_depth * 0.5
+    fx1 = x_center + frame_depth * 0.5
+
+    for idx, (y0, y1) in enumerate(win_spans, start=1):
+        add_box(f"Win_{idx}_Frame_Bot", fx0, fx1, y0, y1, z0, z0 + outer_t, mat_frame)
+        add_box(f"Win_{idx}_Frame_Top", fx0, fx1, y0, y1, z1 - outer_t, z1, mat_frame)
+        add_box(f"Win_{idx}_Frame_L", fx0, fx1, y0, y0 + outer_t, z0 + outer_t, z1 - outer_t, mat_frame)
+        add_box(f"Win_{idx}_Frame_R", fx0, fx1, y1 - outer_t, y1, z0 + outer_t, z1 - outer_t, mat_frame)
+
+        ym = 0.5 * (y0 + y1)
+        add_box(
+            f"Win_{idx}_Mullion_V",
+            fx0 + 0.006,
+            fx1 - 0.006,
+            ym - mullion_t * 0.5,
+            ym + mullion_t * 0.5,
+            z0 + outer_t,
+            z1 - outer_t,
+            mat_frame,
+        )
+
+        inner_h = (z1 - outer_t) - (z0 + outer_t)
+        for row_i in (1, 2):
+            zr = (z0 + outer_t) + inner_h * (row_i / 3.0)
+            add_box(
+                f"Win_{idx}_Transom_H{row_i}",
+                fx0 + 0.006,
+                fx1 - 0.006,
+                y0 + outer_t,
+                y1 - outer_t,
+                zr - mullion_t * 0.5,
+                zr + mullion_t * 0.5,
+                mat_frame,
+            )
+
+        add_box(
+            f"Win_{idx}_Glass",
+            x_center - glass_t * 0.5,
+            x_center + glass_t * 0.5,
+            y0 + outer_t,
+            y1 - outer_t,
+            z0 + outer_t,
+            z1 - outer_t,
+            mat_glass,
+        )
+
+    # Exterior warm-white skylight backdrop outside left windows
+    # Visible only to camera and transmission rays so it brightens the window view without lighting the room
+    sky_panel = add_box(
+        "Exterior_Skylight_Panel",
+        -4.30,
+        -4.25,
+        -3.20,
+        3.20,
+        0.25,
+        3.15,
+        mat_skylight,
+    )
+    sky_panel.visible_camera = True
+    sky_panel.visible_transmission = True
+    sky_panel.visible_diffuse = False
+    sky_panel.visible_glossy = False
+    sky_panel.visible_shadow = False
+
+    log_stage("左墙窗户与窗外天光板完成")
+
+
+def setup_lighting() -> None:
+    world = bpy.data.worlds.new("Warm_Ambient_World")
+    bpy.context.scene.world = world
+    world.use_nodes = True
+    wnodes = world.node_tree.nodes
+    wlinks = world.node_tree.links
+    wnodes.clear()
+
+    w_out = wnodes.new("ShaderNodeOutputWorld")
+    w_out.location = (300, 0)
+    w_bg = wnodes.new("ShaderNodeBackground")
+    w_bg.location = (60, 0)
+    w_bg.inputs["Color"].default_value = (0.96, 0.88, 0.76, 1.0)
+    w_bg.inputs["Strength"].default_value = 0.15
+    wlinks.new(w_bg.outputs["Background"], w_out.inputs["Surface"])
+
+    sun_data = bpy.data.lights.new(name="Sun_Key", type="SUN")
+    sun_data.color = (1.0, 0.72, 0.42)
+    sun_data.energy = 11.0
+    sun_data.angle = math.radians(1.1)
+
+    sun_obj = bpy.data.objects.new(name="Sun_Key", object_data=sun_data)
+    bpy.context.collection.objects.link(sun_obj)
+    sun_obj.location = (-6.0, -2.0, 4.0)
+
+    elev = math.radians(22.5)
+    azim = math.radians(19.0)
+    sun_dir = Vector((
+        math.cos(elev) * math.cos(azim),
+        math.cos(elev) * math.sin(azim),
+        -math.sin(elev),
+    )).normalized()
+    sun_obj.rotation_euler = sun_dir.to_track_quat("-Z", "Y").to_euler()
+
+    fill_data = bpy.data.lights.new(name="Fill_Warm_Bounce", type="AREA")
+    fill_data.shape = "RECTANGLE"
+    fill_data.size = 6.0
+    fill_data.size_y = 2.8
+    fill_data.color = (1.0, 0.90, 0.78)
+    fill_data.energy = 12.0
+    fill_obj = bpy.data.objects.new(name="Fill_Warm_Bounce", object_data=fill_data)
+    bpy.context.collection.objects.link(fill_obj)
+    fill_obj.location = (0.5, -3.6, 1.7)
+    fill_dir = (Vector((0.0, 1.0, 1.5)) - fill_obj.location).normalized()
+    fill_obj.rotation_euler = fill_dir.to_track_quat("-Z", "Y").to_euler()
+
+    log_stage("灯光与世界环境完成")
+
+
+def setup_camera() -> None:
+    cam_data = bpy.data.cameras.new(name="Main_Camera")
+    cam_data.lens = 28.0
+    cam_data.sensor_width = 36.0
+    cam_data.clip_start = 0.05
+    cam_data.clip_end = 100.0
+
+    cam_obj = bpy.data.objects.new(name="Main_Camera", object_data=cam_data)
+    bpy.context.collection.objects.link(cam_obj)
+
+    cam_pos = Vector((-0.12, -5.76, 1.66))
+    target_pos = Vector((-0.12, 0.5, 1.0))
+    cam_obj.location = cam_pos
+
+    # Strictly along +Y facing the back wall (slope = 0) and level horizontally
+    # so all vertical lines stay upright; shift_y frames target_pos.z cleanly
+    horiz_target = Vector((target_pos.x, target_pos.y, cam_pos.z))
+    horiz_dir = (horiz_target - cam_pos).normalized()
+    cam_obj.rotation_euler = horiz_dir.to_track_quat("-Z", "Y").to_euler()
+
+    dist_xy = (horiz_target - cam_pos).length
+    delta_z = target_pos.z - cam_pos.z
+    cam_data.shift_y = (delta_z / dist_xy) * (cam_data.lens / cam_data.sensor_width)
+
+    bpy.context.scene.camera = cam_obj
+    log_stage("相机设置完成")
+
+
+def configure_render_and_run() -> None:
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    scene.cycles.samples = 256
+    scene.cycles.use_adaptive_sampling = True
+    scene.cycles.adaptive_threshold = 0.015
+    scene.cycles.use_denoising = True
+    scene.cycles.max_bounces = 8
+    scene.cycles.diffuse_bounces = 4
+    scene.cycles.glossy_bounces = 4
+    scene.cycles.transmission_bounces = 8
+    scene.cycles.transparent_max_bounces = 8
+
+    prefs = bpy.context.preferences.addons.get("cycles")
+    device_set = False
+    if prefs:
+        cprefs = prefs.preferences
+        for dev_type in ("OPTIX", "CUDA", "METAL", "HIP"):
+            try:
+                cprefs.compute_device_type = dev_type
+                cprefs.get_devices()
+                if any(d.type == dev_type for d in cprefs.devices):
+                    for d in cprefs.devices:
+                        d.use = True
+                    scene.cycles.device = "GPU"
+                    device_set = True
+                    break
+            except Exception:
+                continue
+    if not device_set:
+        scene.cycles.device = "CPU"
+
+    scene.render.resolution_x = 3840
+    scene.render.resolution_y = 2160
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = "PNG"
+
+    try:
+        scene.view_settings.view_transform = "AgX"
+        scene.view_settings.look = "AgX - Medium Contrast"
+    except Exception:
+        scene.view_settings.view_transform = "Filmic"
+        scene.view_settings.look = "Medium Contrast"
+    scene.view_settings.exposure = -0.2
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    out_path = os.path.join(script_dir, "render-stage-empty-4k.png")
+    scene.render.filepath = out_path
+
+    log_stage(f"开始渲染 -> {out_path}")
+    bpy.ops.render.render(write_still=True)
+    log_stage("渲染完成")
+
+
+def main() -> None:
+    clear_scene()
+
+    mat_oak = create_oak_herringbone_material()
+    mat_subfloor = create_subfloor_material()
+    mat_wall = create_cream_plaster_material()
+    mat_baseboard = create_baseboard_material()
+    mat_frame = create_black_frame_material()
+    mat_glass = create_glass_material()
+    mat_skylight = create_skylight_panel_material()
+    log_stage("材质创建完成")
+
+    build_herringbone_floor(mat_oak, mat_subfloor)
+    win_spans = build_walls_and_ceiling(mat_wall, mat_baseboard)
+    build_left_windows(win_spans, mat_frame, mat_glass, mat_skylight)
+
+    setup_lighting()
+    setup_camera()
+    configure_render_and_run()
+    log_stage("DONE")
+
+
+if __name__ == "__main__":
+    main()
